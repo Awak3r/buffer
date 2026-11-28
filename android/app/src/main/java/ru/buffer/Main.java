@@ -60,16 +60,20 @@ public class Main extends Activity {
     @Override public void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req,result,data);
         if (req == 1 && result == RESULT_OK && data != null) {
+            Pair.Saved saved;
             try {
-                Pair pair = Pair.save(this, data.getStringExtra("qr"));
-                pairUpdated = true;
-                showPairing(true, pair.deviceName);
-                status.setText("Компьютер привязан.");
-                if (shared != null) transmit();
-                else Transfer.announce(this, pair);
+                saved = Pair.save(this, data.getStringExtra("qr"));
             } catch (Exception e) {
                 status.setText("QR не подходит или ключ не удалось сохранить.");
+                return;
             }
+            Pair pair = saved.pair;
+            Transfer.confirmPairing(pair, saved.pairingNonce);
+            pairUpdated = true;
+            showPairing(true, pair.deviceName);
+            status.setText("Компьютер привязан.");
+            if (shared != null) transmit();
+            else Transfer.announce(this, pair);
         }
     }
 

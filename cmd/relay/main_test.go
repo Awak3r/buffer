@@ -97,7 +97,7 @@ func TestAndroidPayload(t *testing.T) {
 	b, _ := aes.NewCipher(make([]byte, 32))
 	g, _ := cipher.NewGCM(b)
 	written := make(chan string, 1)
-	go delivery.Receive(c, g, func(value string) error { written <- value; return nil }, nil, nil)
+	go delivery.Receive(c, g, func(value string) error { written <- value; return nil }, nil, nil, nil)
 	for _, expected := range []int{204, 422} {
 		req, _ := http.NewRequest("POST", s.URL+"/clip", bytes.NewReader(body))
 		req.Header.Set("Authorization", "Bearer test")
@@ -123,9 +123,11 @@ func TestAndroidPayload(t *testing.T) {
 	}
 }
 
-func TestPhoneNameAnnouncement(t *testing.T) {
+func TestPairingMetadata(t *testing.T) {
 	const token = "test"
 	const phoneAAD = "buffer/phone-name/v1"
+	const confirmAAD = "buffer/pair-confirm/v1"
+	const pairingNonce = "0123456789abcdef0123456789abcdef"
 	const phoneName = "Тестовый телефон 📱"
 	const clipboardText = "Desktop clipboard\n📋"
 	// Java's AES/GCM/NoPadding with a zero AES-256 key, nonce 000102030405060708090a0b,
@@ -186,10 +188,14 @@ func TestPhoneNameAnnouncement(t *testing.T) {
 			write := func(value string) error { return record("clipboard write", value) }
 			read := func() (string, error) { return clipboardText, record("clipboard read", "") }
 			var recordPhone func(string) error
+			var confirmPair func(string) bool
 			if peer.supported {
 				recordPhone = func(value string) error { return record("phone name", value) }
+				confirmPair = func(value string) bool {
+					return value == pairingNonce && record("pair confirmed", value) == nil
+				}
 			}
-			go delivery.Receive(c, g, write, read, recordPhone)
+			go delivery.Receive(c, g, write, read, recordPhone, confirmPair)
 
 			post := func(t *testing.T, path string, body []byte, wantStatus int, wantCalls ...call) []byte {
 				t.Helper()
@@ -217,9 +223,16 @@ func TestPhoneNameAnnouncement(t *testing.T) {
 				return data
 			}
 
+			confirmation := seal(pairingNonce, confirmAAD)
 			if !peer.supported {
 				post(t, "/clip", fixture, http.StatusUnprocessableEntity)
+				post(t, "/clip", confirmation, http.StatusUnprocessableEntity)
 			} else {
+				post(t, "/clip", confirmation, http.StatusNoContent, call{"pair confirmed", pairingNonce})
+				post(t, "/clip", seal(strings.Repeat("0", 32), confirmAAD), http.StatusUnprocessableEntity)
+				post(t, "/clip", seal("short", confirmAAD), http.StatusUnprocessableEntity)
+				confirmation[len(confirmation)-1] ^= 1
+				post(t, "/clip", confirmation, http.StatusUnprocessableEntity)
 				post(t, "/clip", fixture, http.StatusNoContent, call{"phone name", phoneName})
 				maxName := strings.Repeat("📱", 64)
 				post(t, "/clip", seal(maxName, phoneAAD), http.StatusNoContent, call{"phone name", maxName})
@@ -270,7 +283,7 @@ func TestPull(t *testing.T) {
 	b, _ := aes.NewCipher(make([]byte, 32))
 	g, _ := cipher.NewGCM(b)
 	reads := make(chan struct{}, 2)
-	go delivery.Receive(c, g, nil, func() (string, error) { reads <- struct{}{}; return "Привет 📋", nil }, nil)
+	go delivery.Receive(c, g, nil, func() (string, error) { reads <- struct{}{}; return "Привет 📋", nil }, nil, nil)
 	nonce := make([]byte, 12)
 	proof := g.Seal(nonce, nonce, nil, []byte("buffer/pull/v1"))
 	for _, code := range []int{200, 422} {

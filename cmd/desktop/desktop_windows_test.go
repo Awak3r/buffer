@@ -141,7 +141,11 @@ func TestPairingQR(t *testing.T) {
 			if tc.longToken {
 				p.Token = strings.Repeat("a", 2210)
 			}
-			bitmap, err := encodePairingQR(p, tc.hostname)
+			nonce := "0123456789abcdef0123456789abcdef"
+			if tc.longToken {
+				nonce = ""
+			}
+			bitmap, err := encodePairingQR(p, tc.hostname, nonce)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,6 +156,9 @@ func TestPairingQR(t *testing.T) {
 			payload := string(stored)
 			if tc.want != "" {
 				payload = strings.TrimSuffix(payload, "}") + `,"device_name":"` + tc.want + `"}`
+			}
+			if nonce != "" {
+				payload = strings.TrimSuffix(payload, "}") + `,"pairing_nonce":"` + nonce + `"}`
 			}
 			code, err := qr.New(payload, qr.Medium)
 			if err != nil || !reflect.DeepEqual(bitmap, code.Bitmap()) {
@@ -256,7 +263,7 @@ func TestClientReconnect(t *testing.T) {
 		runClient(ctx, endpoint, p.Token, g, &dialer, func(status connectionStatus) { statuses <- status }, func(string) error {
 			t.Error("unexpected phone-name callback during reconnect test")
 			return nil
-		})
+		}, nil)
 	}()
 	for _, want := range []connectionStatus{authRejected, connected, retrying, connected} {
 		select {

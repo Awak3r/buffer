@@ -174,19 +174,20 @@ func validDeviceName(name string) bool {
 	return true
 }
 
-func pairingQR(p pairing) ([][]bool, error) {
+func pairingQR(p pairing, nonce string) ([][]bool, error) {
 	name, _ := os.Hostname()
-	return encodePairingQR(p, name)
+	return encodePairingQR(p, name, nonce)
 }
 
-func encodePairingQR(p pairing, name string) ([][]bool, error) {
+func encodePairingQR(p pairing, name, nonce string) ([][]bool, error) {
 	if !validDeviceName(name) {
 		name = ""
 	}
 	payload := struct {
 		pairing
-		DeviceName string `json:"device_name,omitempty"`
-	}{p, name}
+		DeviceName   string `json:"device_name,omitempty"`
+		PairingNonce string `json:"pairing_nonce,omitempty"`
+	}{p, name, nonce}
 	for {
 		b, err := json.Marshal(payload)
 		if err != nil {

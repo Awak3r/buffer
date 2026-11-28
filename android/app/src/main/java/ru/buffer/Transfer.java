@@ -16,7 +16,8 @@ import javax.crypto.spec.SecretKeySpec;
 
 final class Transfer {
     private static final int MAX_TEXT_BYTES = 65536;
-    // The relay accepts one request at a time; phone labels share that slot with text.
+    private static final byte[] PAIR_CONFIRM_AAD = "buffer/pair-confirm/v1".getBytes(StandardCharsets.US_ASCII);
+    // The relay accepts one request at a time; pairing and phone labels share that slot with text.
     private static final Executor NETWORK = Executors.newSingleThreadExecutor();
     static final String INVALID_TEXT = "Нужен текст до 64 КиБ без нулевых символов.";
 
@@ -91,6 +92,29 @@ final class Transfer {
                 }
                 done.accept(result);
             });
+        });
+    }
+
+    static void confirmPairing(Pair pair, String nonce) {
+        if (nonce == null) return;
+        NETWORK.execute(() -> {
+            try {
+                SecretKeySpec key = new SecretKeySpec(pair.key, "AES");
+                byte[] plain = nonce.getBytes(StandardCharsets.US_ASCII);
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    if (attempt != 0) Thread.sleep(500L * attempt);
+                    byte[] body = Pair.seal(key, plain, PAIR_CONFIRM_AAD);
+                    HttpURLConnection c = preparePost(pair, "/clip", body.length, 1500, 8000);
+                    try {
+                        try (OutputStream out = c.getOutputStream()) { out.write(body); }
+                        int status = c.getResponseCode();
+                        // The relay may still be registering the PC or handling another request.
+                        if (status != 409 && status != 503) return;
+                    } finally { c.disconnect(); }
+                }
+            } catch (Exception ignored) {
+                // Local pairing is already saved, even if confirmation fails.
+            }
         });
     }
 

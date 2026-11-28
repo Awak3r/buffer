@@ -17,8 +17,7 @@ import javax.crypto.spec.*;
 final class Pair {
     final String url, token, deviceName;
     final byte[] key;
-    Pair(String json) throws Exception {
-        JSONObject p = new JSONObject(json);
+    private Pair(JSONObject p) throws Exception {
         url = p.getString("url");
         URI u = new URI(url);
         token = p.getString("token");
@@ -54,19 +53,34 @@ final class Pair {
         out.write(iv); out.write(cipher.doFinal(plain));
         return out.toByteArray();
     }
-    static Pair save(Context c, String json) throws Exception {
-        Pair pair = new Pair(json);
-        byte[] bytes = seal(localKey(), json.getBytes(StandardCharsets.UTF_8));
+    static final class Saved {
+        final Pair pair;
+        final String pairingNonce;
+
+        private Saved(Pair pair, String pairingNonce) {
+            this.pair = pair;
+            this.pairingNonce = pairingNonce;
+        }
+    }
+
+    static Saved save(Context c, String json) throws Exception {
+        JSONObject p = new JSONObject(json);
+        Pair pair = new Pair(p);
+        Object nonce = p.remove("pairing_nonce");
+        String pairingNonce = nonce instanceof String && ((String)nonce).matches("[0-9a-f]{32}")
+            ? (String)nonce : null;
+        String stored = nonce == null ? json : p.toString();
+        byte[] bytes = seal(localKey(), stored.getBytes(StandardCharsets.UTF_8));
         AtomicFile f = file(c);
         FileOutputStream out = f.startWrite();
         try { out.write(bytes); f.finishWrite(out); }
         catch (IOException e) { f.failWrite(out); throw e; }
-        return pair;
+        return new Saved(pair, pairingNonce);
     }
     static Pair load(Context c) throws Exception {
         byte[] b = file(c).readFully();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, localKey(), new GCMParameterSpec(128, b, 0, 12));
-        return new Pair(new String(cipher.doFinal(Arrays.copyOfRange(b,12,b.length)), StandardCharsets.UTF_8));
+        return new Pair(new JSONObject(new String(cipher.doFinal(Arrays.copyOfRange(b,12,b.length)), StandardCharsets.UTF_8)));
     }
 }

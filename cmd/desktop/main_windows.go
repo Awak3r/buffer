@@ -37,7 +37,7 @@ func (s connectionStatus) String() string {
 	}
 }
 
-func runClient(ctx context.Context, endpoint, token string, g cipher.AEAD, dialer *websocket.Dialer, status func(connectionStatus), recordPhone func(string) error) {
+func runClient(ctx context.Context, endpoint, token string, g cipher.AEAD, dialer *websocket.Dialer, status func(connectionStatus), recordPhone func(string) error, confirmPair func(string) bool) {
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+token)
 	for ctx.Err() == nil {
@@ -46,7 +46,7 @@ func runClient(ctx context.Context, endpoint, token string, g cipher.AEAD, diale
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
 			status(connected)
-			_ = delivery.Receive(c, g, writeClipboard, readClipboard, recordPhone)
+			_ = delivery.Receive(c, g, writeClipboard, readClipboard, recordPhone, confirmPair)
 			stop()
 			c.Close()
 		} else if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
@@ -129,8 +129,8 @@ func main() {
 	}
 	phones := openPhoneCache(name, p)
 	defer phones.close()
-	if err := runTray(ui, p, phones, missing || *showQR, func(ctx context.Context, status func(connectionStatus)) {
-		runClient(ctx, endpoint, p.Token, g, websocket.DefaultDialer, status, phones.record)
+	if err := runTray(ui, p, phones, missing || *showQR, func(ctx context.Context, status func(connectionStatus), confirmPair func(string) bool) {
+		runClient(ctx, endpoint, p.Token, g, websocket.DefaultDialer, status, phones.record, confirmPair)
 	}); err != nil {
 		showMessage(0, "Buffer could not display its notification area icon. Make sure the Windows taskbar is running and try again.", mbError)
 	}

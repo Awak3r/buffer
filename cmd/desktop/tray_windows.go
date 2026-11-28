@@ -21,6 +21,7 @@ const (
 	wmKeySelect   = 0x0401 // NIN_KEYSELECT
 	wmTray        = 0x8001 // WM_APP + 1
 	wmStatus      = 0x8002 // WM_APP + 2
+	wmPairDone    = 0x8003 // WM_APP + 3
 
 	nimAdd        = 0
 	nimModify     = 1
@@ -105,7 +106,7 @@ type tray struct {
 	modern, menuOpen bool
 }
 
-func runTray(ui *pairingUI, p pairing, phones *phoneCache, openQR bool, client func(context.Context, func(connectionStatus))) error {
+func runTray(ui *pairingUI, p pairing, phones *phoneCache, openQR bool, client func(context.Context, func(connectionStatus), func(string) bool)) error {
 	name, _ := windows.UTF16PtrFromString(trayClass)
 	taskbar, _ := windows.UTF16PtrFromString("TaskbarCreated")
 	t := tray{ui: ui, pairing: p, phones: phones}
@@ -133,7 +134,14 @@ func runTray(ui *pairingUI, p pairing, phones *phoneCache, openQR bool, client f
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go client(ctx, func(status connectionStatus) { postMessage.Call(hwnd, wmStatus, uintptr(status), 0) })
+	go client(ctx, func(status connectionStatus) { postMessage.Call(hwnd, wmStatus, uintptr(status), 0) }, func(nonce string) bool {
+		confirmed := ui.confirmationFor(nonce)
+		if confirmed == nil {
+			return false
+		}
+		ok, _, _ := postMessage.Call(hwnd, wmPairDone, confirmed.generation, 0)
+		return ok != 0
+	})
 	if openQR {
 		t.showPairing(hwnd)
 	}
@@ -207,6 +215,8 @@ func (t *tray) windowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				t.addIcon()
 			}
 		}
+	case msg == wmPairDone:
+		t.ui.finishPairing(wParam)
 	case msg == wmClose:
 		postQuitMessage.Call(0)
 	case msg == t.taskbarCreated && msg != 0 && t.icon.Window != 0:
@@ -239,7 +249,9 @@ func (t *tray) showMenu(hwnd uintptr, p point) {
 	const (
 		menuPair    = 1
 		menuExit    = 2
+		menuStartup = 3
 		mfGrayed    = 1
+		mfChecked   = 8
 		mfSeparator = 0x800
 		tpmFlags    = 0x2 | 0x80 | 0x100 // TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD
 	)
@@ -251,6 +263,14 @@ func (t *tray) showMenu(hwnd uintptr, p point) {
 	appendMenuItem(mfGrayed, 0, phoneMenuLabel(t.phones.name()))
 	appendMenu.Call(menu, mfSeparator, 0, 0)
 	appendMenuItem(0, menuPair, pairPhoneLabel)
+	startup, startupErr := autostartEnabled()
+	var startupFlags uintptr
+	if startupErr != nil {
+		startupFlags = mfGrayed
+	} else if startup {
+		startupFlags = mfChecked
+	}
+	appendMenuItem(startupFlags, menuStartup, "Start with Windows")
 	appendMenuItem(0, menuExit, "Exit")
 	setForegroundWindow.Call(hwnd)
 	selected, _, _ := trackPopupMenu.Call(menu, tpmFlags, uintptr(p.X), uintptr(p.Y), 0, hwnd, 0)
@@ -258,6 +278,10 @@ func (t *tray) showMenu(hwnd uintptr, p point) {
 	switch selected {
 	case menuPair:
 		t.showPairing(hwnd)
+	case menuStartup:
+		if err := setAutostart(!startup); err != nil {
+			showMessage(hwnd, "Could not change Start with Windows.\n\n"+err.Error(), mbError)
+		}
 	case menuExit:
 		postQuitMessage.Call(0)
 	default:

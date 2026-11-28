@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"unicode/utf16"
 	"unsafe"
 
@@ -93,8 +96,20 @@ type pairingUI struct {
 	module, setupProc, qrProc uintptr
 	submit                    func(relay, token string) error
 	qrWindow                  uintptr
+	generation                uintptr
+	active                    atomic.Pointer[pairingConfirmation]
+	bitmap                    [][]bool
+}
 
-	bitmap [][]bool
+type pairingConfirmation struct {
+	nonce      string
+	generation uintptr
+}
+
+func newPairingNonce() string {
+	var random [16]byte
+	rand.Read(random[:])
+	return hex.EncodeToString(random[:])
 }
 
 func newPairingUI() (*pairingUI, error) {
@@ -125,7 +140,7 @@ func (u *pairingUI) setup(path string) (p pairing, saved bool, err error) {
 		if err != nil {
 			return err
 		}
-		if _, err := pairingQR(candidate); err != nil {
+		if _, err := pairingQR(candidate, newPairingNonce()); err != nil {
 			return err
 		}
 		b, err := json.Marshal(candidate) // Keep the stored schema independent of the QR payload.
@@ -179,7 +194,8 @@ func (u *pairingUI) showTrayQR(owner uintptr, p pairing) error {
 		setForegroundWindow.Call(u.qrWindow)
 		return nil
 	}
-	bitmap, err := pairingQR(p)
+	nonce := newPairingNonce()
+	bitmap, err := pairingQR(p, nonce)
 	if err != nil {
 		return err
 	}
@@ -190,9 +206,27 @@ func (u *pairingUI) showTrayQR(owner uintptr, p pairing) error {
 		u.bitmap = nil
 		return errQRWindow
 	}
+	u.generation++
+	u.active.Store(&pairingConfirmation{nonce: nonce, generation: u.generation})
 	showWindow.Call(hwnd, 5) // SW_SHOW
 	setForegroundWindow.Call(hwnd)
 	return nil
+}
+
+// The receiver runs off the UI thread; only the dialog thread can close a window.
+func (u *pairingUI) confirmationFor(nonce string) *pairingConfirmation {
+	active := u.active.Load()
+	if active != nil && active.nonce == nonce {
+		return active
+	}
+	return nil
+}
+
+func (u *pairingUI) finishPairing(generation uintptr) {
+	// A delayed notification must not close a different QR window opened in the meantime.
+	if active := u.active.Load(); active != nil && active.generation == generation && u.qrWindow != 0 {
+		destroyWindow.Call(u.qrWindow)
+	}
 }
 
 func (u *pairingUI) qrDialogProc(hwnd, msg, wParam, lParam uintptr) uintptr {
@@ -207,6 +241,7 @@ func (u *pairingUI) qrDialogProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		destroyWindow.Call(hwnd)
 		return 1
 	case msg == wmNCDestroy && u.qrWindow == hwnd:
+		u.active.Store(nil)
 		u.qrWindow, u.bitmap = 0, nil
 	}
 	return 0
