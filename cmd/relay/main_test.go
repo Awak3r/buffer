@@ -62,7 +62,7 @@ func TestDelivery(t *testing.T) {
 		if code, e := post(token); code != 409 || e != nil {
 			t.Fatalf("busy: %d %v", code, e)
 		}
-		if err = c.WriteJSON(receipt{ID: "another-message", OK: true}); err != nil {
+		if err = c.WriteJSON(delivery.Receipt{ID: "another-message", OK: true}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -70,7 +70,7 @@ func TestDelivery(t *testing.T) {
 			t.Fatal("accepted wrong receipt")
 		case <-time.After(25 * time.Millisecond):
 		}
-		if err = c.WriteJSON(receipt{ID: msg.ID, OK: want == 204}); err != nil {
+		if err = c.WriteJSON(delivery.Receipt{ID: msg.ID, OK: want == 204}); err != nil {
 			t.Fatal(err)
 		}
 		if code := <-result; code != want {

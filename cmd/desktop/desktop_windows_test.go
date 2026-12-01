@@ -1,8 +1,10 @@
 package main
 
 import (
+	"buffer/internal/delivery"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -221,6 +223,55 @@ func TestClaimInstance(t *testing.T) {
 	release()
 }
 
+func TestClientRejectsPhoneNameWithoutRecorder(t *testing.T) {
+	p := testPairing()
+	_, g, err := p.clientConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, g.NonceSize())
+	rand.Read(nonce)
+	data := g.Seal(nonce, nonce, []byte("Test phone"), []byte("buffer/phone-name/v1"))
+	receipts := make(chan delivery.Receipt, 1)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.WriteJSON(map[string]any{"id": "phone-name", "data": data}); err != nil {
+			return
+		}
+		var res delivery.Receipt
+		if conn.ReadJSON(&res) == nil {
+			receipts <- res
+		}
+	}))
+	defer server.Close()
+	dialer := websocket.Dialer{TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig, HandshakeTimeout: 2 * time.Second}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runClient(ctx, "wss"+strings.TrimPrefix(server.URL, "https"), p.Token, g, &dialer, func(connectionStatus) {}, nil, nil, func(string) {})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case res := <-receipts:
+		if res.ID != "phone-name" || res.OK || res.Failure != "" {
+			t.Fatalf("receipt = %+v, want rejection without a recorder", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not acknowledge unsupported phone-name request")
+	}
+}
+
 func TestClientReconnect(t *testing.T) {
 	p := testPairing()
 	var attempts atomic.Int32
@@ -263,7 +314,7 @@ func TestClientReconnect(t *testing.T) {
 		runClient(ctx, endpoint, p.Token, g, &dialer, func(status connectionStatus) { statuses <- status }, func(string) error {
 			t.Error("unexpected phone-name callback during reconnect test")
 			return nil
-		}, nil)
+		}, nil, func(string) {})
 	}()
 	for _, want := range []connectionStatus{authRejected, connected, retrying, connected} {
 		select {

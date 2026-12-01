@@ -1,6 +1,7 @@
 package main
 
 import (
+	"buffer/internal/delivery"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -19,15 +20,10 @@ type packet struct {
 	ID   string `json:"id"`
 	Data []byte `json:"data"`
 }
-type receipt struct {
-	Data []byte `json:"data,omitempty"`
-	ID   string `json:"id"`
-	OK   bool   `json:"ok"`
-}
 type peer struct {
 	conn    *websocket.Conn
 	busy    chan struct{}
-	replies chan receipt
+	replies chan delivery.Receipt
 	done    chan struct{}
 }
 type relay struct {
@@ -58,7 +54,7 @@ func (s *relay) listen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
-	p := &peer{c, make(chan struct{}, 1), make(chan receipt, 1), make(chan struct{})}
+	p := &peer{c, make(chan struct{}, 1), make(chan delivery.Receipt, 1), make(chan struct{})}
 	s.mu.Lock()
 	old := s.pc
 	s.pc = p
@@ -93,7 +89,7 @@ func (s *relay) listen(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	for {
-		var a receipt
+		var a delivery.Receipt
 		if c.ReadJSON(&a) != nil {
 			return
 		}
@@ -147,7 +143,14 @@ func (s *relay) send(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !a.OK {
-				http.Error(w, "clipboard write failed", 422)
+				switch a.Failure {
+				case delivery.FailureBusy:
+					http.Error(w, "busy", http.StatusConflict)
+				case delivery.FailureTimeout:
+					http.Error(w, "operation timeout", http.StatusGatewayTimeout)
+				default:
+					http.Error(w, "desktop rejected request", http.StatusUnprocessableEntity)
+				}
 				return
 			}
 			if pull {

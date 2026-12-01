@@ -47,8 +47,79 @@ func receivePush(g cipher.AEAD, data []byte, write, recordPhone func(string) err
 	return err == nil && ValidPhoneName(string(plain)) && recordPhone(string(plain)) == nil
 }
 
-// Receive acknowledges requests only after the corresponding operation succeeds.
-func Receive(c *websocket.Conn, g cipher.AEAD, write func(string) error, read func() (string, error), recordPhone func(string) error, confirmPair func(string) bool) error {
+type request struct {
+	Pull bool
+	ID   string
+	Data []byte
+}
+
+type ReceiptFailure string
+
+const (
+	FailureBusy    ReceiptFailure = "busy"
+	FailureTimeout ReceiptFailure = "timeout"
+)
+
+// Receipt acknowledges one request. Older relays use OK and ignore Failure.
+type Receipt struct {
+	ID      string         `json:"id"`
+	OK      bool           `json:"ok"`
+	Data    []byte         `json:"data,omitempty"`
+	Failure ReceiptFailure `json:"failure,omitempty"`
+}
+
+// Receiver serializes desktop operations across reconnects. A timed-out native
+// operation may still be running; a new connection must not start another one.
+type Receiver struct {
+	g         cipher.AEAD
+	write     func(string) error
+	read      func() (string, error)
+	phone     func(string) error
+	confirm   func(string) bool
+	slot      chan struct{}
+	log       func(string)
+	opTimeout time.Duration
+}
+
+func NewReceiver(g cipher.AEAD, write func(string) error, read func() (string, error), phone func(string) error, confirm func(string) bool, log func(string)) *Receiver {
+	return &Receiver{g: g, write: write, read: read, phone: phone, confirm: confirm,
+		slot: make(chan struct{}, 1), log: log, opTimeout: 4 * time.Second}
+}
+
+func (r *Receiver) event(message string) {
+	if r.log != nil {
+		r.log(message)
+	}
+}
+
+func (r *Receiver) handle(m request) Receipt {
+	res := Receipt{ID: m.ID}
+	if !m.Pull {
+		res.OK = receivePush(r.g, m.Data, r.write, r.phone, r.confirm)
+		return res
+	}
+	g := r.g
+	if r.read == nil || len(m.Data) != g.NonceSize()+g.Overhead() {
+		return res
+	}
+	if _, err := g.Open(nil, m.Data[:g.NonceSize()], m.Data[g.NonceSize():], []byte("buffer/pull/v1")); err != nil {
+		return res
+	}
+	value, err := r.read()
+	if err == nil && len(value) > 0 && len(value) <= 65536 {
+		nonce := make([]byte, g.NonceSize())
+		rand.Read(nonce)
+		res.Data = g.Seal(nonce, nonce, []byte(value), m.Data)
+		res.OK = true
+	}
+	return res
+}
+
+// Receive handles one connection. Reuse the same Receiver on reconnect.
+func (r *Receiver) Receive(c *websocket.Conn) error {
+	done := make(chan struct{})
+	defer close(done)
+	defer c.Close()
 	c.SetReadLimit(96 << 10)
 	c.SetReadDeadline(time.Now().Add(70 * time.Second))
 	pong := c.PingHandler()
@@ -58,40 +129,83 @@ func Receive(c *websocket.Conn, g cipher.AEAD, write func(string) error, read fu
 		}
 		return pong(data)
 	})
+	requests := make(chan request)
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			var m request
+			if err := c.ReadJSON(&m); err != nil {
+				readErr <- err
+				return
+			}
+			select {
+			case requests <- m:
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	ack := func(res Receipt) error {
+		c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		return c.WriteJSON(res)
+	}
+	var pending <-chan Receipt
+	var pendingID string
+	var timer *time.Timer
+	var deadline <-chan time.Time
+	clearPending := func() {
+		timer.Stop()
+		pending, pendingID, deadline, timer = nil, "", nil, nil
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
-		var m struct {
-			Pull bool
-			ID   string
-			Data []byte
-		}
-		if err := c.ReadJSON(&m); err != nil {
+		select {
+		case err := <-readErr:
 			return err
-		}
-		ok := false
-		var response []byte
-		if m.Pull {
-			if read != nil && len(m.Data) == g.NonceSize()+g.Overhead() {
-				_, err := g.Open(nil, m.Data[:g.NonceSize()], m.Data[g.NonceSize():], []byte("buffer/pull/v1"))
-				if err == nil {
-					value, err := read()
-					if err == nil && len(value) > 0 && len(value) <= 65536 {
-						nonce := make([]byte, g.NonceSize())
-						rand.Read(nonce)
-						response = g.Seal(nonce, nonce, []byte(value), m.Data)
-						ok = true
-					}
+		case <-deadline:
+			r.event("operation timed out")
+			res := Receipt{ID: pendingID, Failure: FailureTimeout}
+			// Discard the eventual result, but let the worker release the slot
+			// only after the operation really returns.
+			clearPending()
+			if err := ack(res); err != nil {
+				return err
+			}
+		case res := <-pending:
+			clearPending()
+			if err := ack(res); err != nil {
+				return err
+			}
+		case m := <-requests:
+			if pending == nil {
+				select {
+				case r.slot <- struct{}{}:
+					result := make(chan Receipt, 1)
+					pending, pendingID = result, m.ID
+					timer = time.NewTimer(r.opTimeout)
+					deadline = timer.C
+					go func() {
+						res := r.handle(m)
+						<-r.slot
+						result <- res
+					}()
+					continue
+				default:
 				}
 			}
-		} else {
-			ok = receivePush(g, m.Data, write, recordPhone, confirmPair)
-		}
-		c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		if err := c.WriteJSON(struct {
-			ID   string `json:"id"`
-			OK   bool   `json:"ok"`
-			Data []byte `json:"data,omitempty"`
-		}{m.ID, ok, response}); err != nil {
-			return err
+			r.event("request rejected; previous operation still running")
+			if err := ack(Receipt{ID: m.ID, Failure: FailureBusy}); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func Receive(c *websocket.Conn, g cipher.AEAD, write func(string) error, read func() (string, error), phone func(string) error, confirm func(string) bool) error {
+	return NewReceiver(g, write, read, phone, confirm, nil).Receive(c)
 }

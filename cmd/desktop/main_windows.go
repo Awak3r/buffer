@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -37,7 +38,24 @@ func (s connectionStatus) String() string {
 	}
 }
 
-func runClient(ctx context.Context, endpoint, token string, g cipher.AEAD, dialer *websocket.Dialer, status func(connectionStatus), recordPhone func(string) error, confirmPair func(string) bool) {
+func runClient(ctx context.Context, endpoint, token string, g cipher.AEAD, dialer *websocket.Dialer, status func(connectionStatus), recordPhone func(string) error, confirmPair func(string) bool, event func(string)) {
+	var tracedRecordPhone func(string) error
+	if recordPhone != nil {
+		tracedRecordPhone = func(name string) (err error) {
+			finish := traceOperation(event, "phone name update")
+			defer func() { finish(err) }()
+			return recordPhone(name)
+		}
+	}
+	receiver := delivery.NewReceiver(g, func(text string) (err error) {
+		finish := traceOperation(event, "clipboard write")
+		defer func() { finish(err) }()
+		return writeClipboard(text)
+	}, func() (text string, err error) {
+		finish := traceOperation(event, "clipboard read")
+		defer func() { finish(err) }()
+		return readClipboard()
+	}, tracedRecordPhone, confirmPair, event)
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+token)
 	for ctx.Err() == nil {
@@ -45,12 +63,23 @@ func runClient(ctx context.Context, endpoint, token string, g cipher.AEAD, diale
 		c, response, err := dialer.DialContext(ctx, endpoint, h)
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
+			event("relay connected")
 			status(connected)
-			_ = delivery.Receive(c, g, writeClipboard, readClipboard, recordPhone, confirmPair)
+			err = receiver.Receive(c)
 			stop()
-			c.Close()
+			var netErr net.Error
+			switch {
+			case ctx.Err() != nil:
+			case errors.As(err, &netErr) && netErr.Timeout():
+				event("relay connection timed out")
+			default:
+				event("relay connection closed")
+			}
 		} else if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
 			next = authRejected
+			event("relay rejected authorization")
+		} else if ctx.Err() == nil {
+			event("relay connection attempt failed")
 		}
 		if ctx.Err() != nil {
 			return
@@ -127,10 +156,13 @@ func main() {
 		showMessage(0, invalidPairing, mbError)
 		return
 	}
+	event, flushDiagnostics := startDiagnostics(name)
+	defer flushDiagnostics()
+	event("Buffer started")
 	phones := openPhoneCache(name, p)
 	defer phones.close()
 	if err := runTray(ui, p, phones, missing || *showQR, func(ctx context.Context, status func(connectionStatus), confirmPair func(string) bool) {
-		runClient(ctx, endpoint, p.Token, g, websocket.DefaultDialer, status, phones.record, confirmPair)
+		runClient(ctx, endpoint, p.Token, g, websocket.DefaultDialer, status, phones.record, confirmPair, event)
 	}); err != nil {
 		showMessage(0, "Buffer could not display its notification area icon. Make sure the Windows taskbar is running and try again.", mbError)
 	}
